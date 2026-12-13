@@ -1,8 +1,8 @@
-/* Hafez reader: list of ghazals, verse-synced recitation, verse-by-verse sharh. */
+/* Persian poetry reader: collections → searchable list → piece with synced recitation and verse-by-verse sharh. */
 (function () {
   "use strict";
 
-  const GHAZALS = window.GHAZALS || [];
+  const LIBRARY = window.LIBRARY || [];
   const view = document.getElementById("view");
   const audio = document.getElementById("audio");
   const player = document.getElementById("player");
@@ -16,6 +16,12 @@
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   // Remove Arabic diacritics (harakat) but keep letters and ZWNJ
   const plain = (s) => s.replace(/[ً-ٰٟۡ]/g, "");
+  // For search: no diacritics, unify Arabic/Persian letter forms and digits, no ZWNJ
+  const norm = (s) => plain(String(s))
+    .replace(/[يى]/g, "ی").replace(/ك/g, "ک").replace(/[أإآ]/g, "ا").replace(/ة/g, "ه")
+    .replace(/[‌‏]/g, " ").replace(/[۰-۹]/g, (d) => FA.indexOf(d))
+    .replace(/\s+/g, " ").trim();
+  const chevron = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>`;
 
   /* ---------- settings ---------- */
   const settings = Object.assign(
@@ -27,38 +33,46 @@
   applySize();
 
   /* ---------- state ---------- */
-  let g = null;          // current ghazal
+  let coll = null;       // current collection
+  let g = null;          // current piece
   let rec = null;        // current recitation
   let activeMesra = -1;
   let seeking = false;
+  const pieceCache = new Map();
+  const listQuery = {};  // remembered search per collection
 
   /* ---------- routing ---------- */
-  function route() {
-    const m = location.hash.match(/^#\/g\/(\d+)/);
-    const target = m && GHAZALS.find((x) => x.num === Number(m[1]));
-    if (target) showGhazal(target);
-    else showHome();
+  async function route() {
+    const h = location.hash;
+    const old = h.match(/^#\/g\/(\d+)/); // links from the first version
+    if (old) { location.replace(`#/c/hafez/${old[1]}`); return; }
+
+    const m = h.match(/^#\/c\/([\w-]+)(?:\/([\w-]+))?/);
+    const c = m && LIBRARY.find((x) => x.id === m[1]);
+    if (!c) return showHome();
+    if (!m[2]) return showList(c);
+    const item = c.items.find((x) => x.id === m[2]);
+    if (!item) return showList(c);
+    await showPiece(c, item);
   }
   window.addEventListener("hashchange", route);
 
   /* ---------- home ---------- */
   function showHome() {
-    stopAudio();
-    g = null;
-    player.hidden = true;
-    document.title = "دیوان حافظ";
+    leavePiece();
+    coll = null;
+    document.title = "گنجینهٔ سخن";
     view.innerHTML = `
       <section class="hero">
         ${ornament()}
-        <h1>دیوان حافظ</h1>
-        <p>غزل‌ها با خوانش و شرح بیت به بیت</p>
+        <h1>گنجینهٔ سخن</h1>
+        <p>شعر فارسی با خوانش و شرح</p>
       </section>
-      <ul class="list">
-        ${GHAZALS.map((x) => `
-          <li><a href="#/g/${x.num}">
-            <span class="num">غزل ${x.numFa}</span>
-            <span class="first">${esc(plain(x.beyts[0].m1))}</span>
-            <span class="meta">${fa(x.beyts.length)} بیت · ${fa(x.recitations.length)} خوانش</span>
+      <ul class="list colls">
+        ${LIBRARY.map((c) => `
+          <li><a href="#/c/${c.id}">
+            <span class="first">${esc(c.title)}</span>
+            <span class="meta">${esc(c.subtitle)} · ${fa(c.items.length)} ${esc(c.itemLabel)}</span>
           </a></li>`).join("")}
       </ul>
       <p class="foot">متن و خوانش‌ها از <a href="https://ganjoor.net" target="_blank" rel="noopener">گنجور</a> · شرح‌ها پیش‌نویس‌اند</p>`;
@@ -75,19 +89,83 @@
       </g></svg>`;
   }
 
-  /* ---------- ghazal ---------- */
-  function showGhazal(target) {
-    if (g !== target) stopAudio();
-    g = target;
-    document.title = `غزل ${g.numFa} · حافظ`;
+  /* ---------- collection list ---------- */
+  function itemRow(c, x) {
+    return `<li><a href="#/c/${c.id}/${x.id}">
+      <span class="num">${esc(c.itemLabel)} ${x.numFa}${x.sharh ? "" : ` <span class="soon">· بدون شرح</span>`}</span>
+      <span class="first">${esc(c.listBy === "name" ? x.name : x.first)}</span>
+      ${c.listBy === "name" ? `<span class="meta line">${esc(x.first)}</span>` : ""}
+      <span class="meta">${fa(x.beyts)} بیت${x.recs ? ` · ${fa(x.recs)} خوانش` : ""}</span>
+    </a></li>`;
+  }
+
+  function showList(c) {
+    leavePiece();
+    const sameColl = coll === c;
+    coll = c;
+    document.title = c.title;
+    const featured = c.featured.map((id) => c.items.find((x) => x.id === id)).filter(Boolean);
+    view.innerHTML = `
+      <div class="topbar"><a class="back" href="#/">${chevron} خانه</a></div>
+      <header class="g-head">
+        <h2>${esc(c.title)}</h2>
+        <p class="sub">${esc(c.subtitle)}</p>
+      </header>
+      <input id="q" class="search" type="search" inputmode="search" autocomplete="off"
+        placeholder="جست‌وجو: شماره یا واژه‌ای از ${esc(c.itemLabel)}" value="${esc(listQuery[c.id] || "")}">
+      ${featured.length ? `<h3 class="sec" data-featured>برگزیده</h3><ul class="list" data-featured>${featured.map((x) => itemRow(c, x)).join("")}</ul>` : ""}
+      <h3 class="sec" id="all-title">همهٔ ${esc(c.itemLabel)}‌ها</h3>
+      <ul class="list" id="all"></ul>`;
+    const q = view.querySelector("#q");
+    const render = () => {
+      listQuery[c.id] = q.value;
+      const term = norm(q.value);
+      const list = term
+        ? c.items.filter((x) => x.id === term || norm(x.first + " " + x.name).includes(term))
+        : c.items;
+      view.querySelectorAll("[data-featured]").forEach((el) => (el.hidden = !!term));
+      view.querySelector("#all-title").textContent = term ? `${fa(list.length)} نتیجه` : `همهٔ ${c.itemLabel}‌ها`;
+      view.querySelector("#all").innerHTML = list.map((x) => itemRow(c, x)).join("");
+    };
+    q.addEventListener("input", render);
+    render();
+    if (!sameColl) window.scrollTo(0, 0);
+  }
+
+  /* ---------- piece ---------- */
+  async function loadPiece(c, id) {
+    const key = c.id + "/" + id;
+    if (!pieceCache.has(key)) {
+      const res = await fetch(`data/${c.id}/${id}.json`);
+      if (!res.ok) throw new Error(res.status);
+      pieceCache.set(key, await res.json());
+    }
+    return pieceCache.get(key);
+  }
+
+  async function showPiece(c, item) {
+    let piece;
+    try { piece = await loadPiece(c, item.id); }
+    catch (_) { toast("بارگیری ممکن نشد؛ اتصال اینترنت را بررسی کنید"); return; }
+    if (g !== piece) stopAudio();
+    coll = c;
+    g = piece;
+    renderPiece();
+    setupPlayer();
+    window.scrollTo(0, 0);
+  }
+
+  function renderPiece() {
+    const c = coll;
+    const label = c.itemLabel;
+    document.title = `${label} ${g.numFa} · ${c.title}`;
     const t = (s) => esc(settings.harakat ? s : plain(s));
+    const idx = c.items.findIndex((x) => x.id === g.id);
+    const prev = c.items[idx - 1], next = c.items[idx + 1];
 
     view.innerHTML = `
       <div class="topbar">
-        <a class="back" href="#/">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-          غزل‌ها
-        </a>
+        <a class="back" href="#/c/${c.id}">${chevron} ${esc(label)}‌ها</a>
         <div class="tools">
           <button class="chip" data-act="smaller" aria-label="کوچک‌تر">آ−</button>
           <button class="chip" data-act="bigger" aria-label="بزرگ‌تر">آ+</button>
@@ -96,9 +174,10 @@
         </div>
       </div>
       <header class="g-head">
-        <div class="num">غزل شمارهٔ ${g.numFa}</div>
+        <div class="num">${esc(label)} شمارهٔ ${g.numFa}</div>
         <h2>${esc(g.name)}</h2>
-        <p class="intro">${esc(g.intro)}</p>
+        ${g.intro ? `<p class="intro">${esc(g.intro)}</p>` : ""}
+        ${g.hasSharh ? `<p class="hint">برای دیدن شرح، روی هر بیت بزنید.</p>` : `<p class="hint">شرح این ${esc(label)} هنوز آماده نشده است.</p>`}
       </header>
       <section class="beyts">
         ${g.beyts.map((b, i) => `
@@ -111,22 +190,24 @@
               </span>
             </button>
             <div class="sharh">
-              <h4>واژه‌ها</h4>
-              <ul class="words">${b.words.map(([w, m]) => `<li><b>${esc(w)}</b>${esc(m)}</li>`).join("")}</ul>
-              <h4>معنی بیت</h4>
-              <p>${esc(b.meaning)}</p>
-              ${b.note ? `<h4>نکته</h4><p>${esc(b.note)}</p>` : ""}
-              <button class="play-here" data-play="${i}">
+              ${b.meaning ? `
+                ${b.words && b.words.length ? `<h4>واژه‌ها</h4>
+                <ul class="words">${b.words.map(([w, m]) => `<li><b>${esc(w)}</b>${esc(m)}</li>`).join("")}</ul>` : ""}
+                <h4>معنی بیت</h4>
+                <p>${esc(b.meaning)}</p>
+                ${b.note ? `<h4>نکته</h4><p>${esc(b.note)}</p>` : ""}` : `<p class="muted">شرح این بیت به‌زودی.</p>`}
+              ${g.recitations.length ? `<button class="play-here" data-play="${i}">
                 <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></svg> خوانش از این بیت
-              </button>
+              </button>` : ""}
             </div>
           </article>`).join("")}
       </section>
-      <p class="source">متن و خوانش از <a href="${g.ganjoorUrl}" target="_blank" rel="noopener">گنجور</a>.
+      <nav class="pager">
+        ${prev ? `<a href="#/c/${c.id}/${prev.id}">${chevron}<span>${esc(label)} ${prev.numFa}</span></a>` : "<span></span>"}
+        ${next ? `<a class="next" href="#/c/${c.id}/${next.id}"><span>${esc(label)} ${next.numFa}</span>${chevron}</a>` : "<span></span>"}
+      </nav>
+      <p class="source">متن و خوانش از <a href="${g.source}" target="_blank" rel="noopener">گنجور</a>.
         شرح‌ها پیش‌نویس هوش مصنوعی‌اند و هنوز بازبینی نشده‌اند.</p>`;
-
-    setupPlayer();
-    window.scrollTo(0, 0);
   }
 
   view.addEventListener("click", (e) => {
@@ -155,7 +236,7 @@
   function rerenderKeepingState() {
     const open = [...view.querySelectorAll(".beyt.open")].map((el) => el.dataset.i);
     const y = window.scrollY;
-    showGhazal(g); // same ghazal: audio keeps playing
+    renderPiece(); // audio keeps playing
     open.forEach((i) => {
       const el = view.querySelector(`.beyt[data-i="${i}"]`);
       if (el) { el.classList.add("open"); el.querySelector(".beyt-main").setAttribute("aria-expanded", "true"); }
@@ -166,11 +247,19 @@
   }
 
   /* ---------- player ---------- */
+  function leavePiece() {
+    stopAudio();
+    g = null;
+    player.hidden = true;
+  }
+
   function setupPlayer() {
+    if (!g.recitations.length) { player.hidden = true; return; }
     player.hidden = false;
     reciterSel.innerHTML = g.recitations
       .map((r, i) => `<option value="${i}">خوانش: ${esc(r.artist)}</option>`).join("");
-    const saved = settings.reciter[g.num] || 0;
+    const key = coll.id + "/" + g.id;
+    const saved = settings.reciter[key] ?? settings.reciter[g.num] ?? 0;
     reciterSel.value = String(Math.min(saved, g.recitations.length - 1));
     if (!rec || !g.recitations.includes(rec)) selectRecitation(Number(reciterSel.value), false);
     updatePlayState();
@@ -179,8 +268,9 @@
   function selectRecitation(i, autoplay) {
     const wasAt = currentMesra();
     rec = g.recitations[i];
-    settings.reciter[g.num] = i; saveSettings();
+    settings.reciter[coll.id + "/" + g.id] = i; saveSettings();
     audio.src = rec.src;
+    seek.value = 0;
     activeMesra = -1;
     clearHighlight();
     if (autoplay) {
@@ -213,7 +303,10 @@
 
   btnPlay.addEventListener("click", () => {
     if (!rec) return;
-    if (audio.paused) play(); else audio.pause();
+    if (audio.paused) {
+      if (rec.stopMs && audio.currentTime * 1000 >= rec.stopMs) audio.currentTime = 0;
+      play();
+    } else audio.pause();
   });
   document.getElementById("btn-next").addEventListener("click", () => jumpBeyt(+1));
   document.getElementById("btn-prev").addEventListener("click", () => jumpBeyt(-1));
@@ -264,13 +357,18 @@
     }
   }
 
+  const endSec = () => (rec && rec.stopMs ? rec.stopMs / 1000 : audio.duration);
   const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); return fa(Math.floor(s / 60)) + ":" + fa(String(s % 60).padStart(2, "0")); };
 
   audio.addEventListener("timeupdate", () => {
     if (!rec) return;
+    if (rec.stopMs && audio.currentTime * 1000 >= rec.stopMs && !audio.paused) {
+      audio.pause(); highlight(-1); // the tale ends here
+    }
     highlight(currentMesra());
-    if (!seeking && audio.duration) seek.value = Math.round((audio.currentTime / audio.duration) * 1000);
-    timeEl.textContent = fmt(audio.currentTime) + " / " + fmt(audio.duration);
+    const dur = endSec();
+    if (!seeking && dur) seek.value = Math.min(1000, Math.round((audio.currentTime / dur) * 1000));
+    timeEl.textContent = fmt(Math.min(audio.currentTime, dur || Infinity)) + " / " + fmt(dur);
   });
   audio.addEventListener("playing", () => { player.classList.remove("loading"); updatePlayState(); });
   audio.addEventListener("pause", updatePlayState);
@@ -281,7 +379,7 @@
   seek.addEventListener("input", () => { seeking = true; });
   seek.addEventListener("change", () => {
     seeking = false;
-    if (audio.duration) audio.currentTime = (seek.value / 1000) * audio.duration;
+    if (endSec()) audio.currentTime = (seek.value / 1000) * endSec();
   });
 
   function updatePlayState() {
@@ -295,9 +393,9 @@
   function setMediaSession() {
     if (!("mediaSession" in navigator) || !g || !rec) return;
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: `غزل ${g.numFa}: ${g.name}`,
+      title: `${coll.itemLabel} ${g.numFa}: ${g.name}`,
       artist: rec.artist,
-      album: "دیوان حافظ",
+      album: coll.title,
       artwork: [{ src: "icons/icon-512.png", sizes: "512x512", type: "image/png" }],
     });
     try {

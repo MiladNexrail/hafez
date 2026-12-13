@@ -75,6 +75,7 @@ main {
 .list .num { color: var(--accent); font-size: .85rem; font-weight: 700; }
 .list .first { display: block; font-size: 1.15rem; margin-top: 2px; }
 .list .meta { display: block; color: var(--muted); font-size: .85rem; }
+.list .meta.line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .foot { margin-top: 28px; color: var(--muted); font-size: .8rem; text-align: center; }
 .foot a { text-decoration: underline; }
@@ -150,6 +151,31 @@ main {
   padding: 4px 12px; font-size: .85rem; cursor: pointer; color: var(--accent);
 }
 .sharh .play-here svg { width: 14px; height: 14px; fill: currentColor; }
+
+.g-head .sub { color: var(--muted); margin: 2px 0 0; }
+.g-head .hint { color: var(--muted); font-size: .8rem; margin: 8px 0 0; }
+.muted { color: var(--muted); }
+.soon { color: var(--muted); font-weight: 400; }
+
+.search {
+  width: 100%; font: inherit; color: var(--ink);
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  padding: 10px 14px; margin: 4px 0 6px; outline: none;
+}
+.search:focus { border-color: var(--accent); }
+.sec { font-size: .9rem; color: var(--accent); margin: 18px 4px 0; }
+.sec + .list { margin-top: 8px; }
+.list[hidden], .sec[hidden] { display: none; }
+#all li { content-visibility: auto; contain-intrinsic-size: auto 96px; }
+
+.pager { display: flex; justify-content: space-between; gap: 10px; margin-top: 18px; }
+.pager a {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 999px;
+  padding: 6px 14px; color: var(--accent); font-weight: 700; font-size: .9rem;
+}
+.pager svg { width: 18px; height: 18px; }
+.pager .next svg { transform: scaleX(-1); }
 
 .source { margin-top: 22px; color: var(--muted); font-size: .8rem; text-align: center; }
 .source a { text-decoration: underline; }

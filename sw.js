@@ -1,11 +1,11 @@
 /* Offline cache for the app shell. Recitations stream from Ganjoor and need internet. */
-const CACHE = "hafez-v1";
+const CACHE = "hafez-v2";
 const SHELL = [
   "./",
   "index.html",
   "app.css",
   "app.js",
-  "data/ghazals.js",
+  "data/index.js",
   "manifest.webmanifest",
   "fonts/Vazirmatn-Regular.woff2",
   "fonts/Vazirmatn-Bold.woff2",
