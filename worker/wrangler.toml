@@ -1,0 +1,7 @@
+name = "ganjineh-voice"
+main = "worker.js"
+compatibility_date = "2026-05-01"
+
+[[kv_namespaces]]
+binding = "VOICES"
+id = "e3575530c3e048f1905e5fb5ba9274d3"

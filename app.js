@@ -38,8 +38,22 @@
   let rec = null;        // current recitation
   let activeMesra = -1;
   let seeking = false;
-  let mine = null;       // the user's own recording of the current piece, if any
-  const recs = () => (g ? (mine ? [mine, ...g.recitations] : g.recitations) : []);
+  let mine = null;       // the user's own recording of the current piece, kept on this device (not shared yet)
+  let shared = [];       // voices friends (and you) shared for the current piece
+  const recs = () => (g ? [...(mine ? [mine] : []), ...shared, ...g.recitations] : []);
+
+  /* ---------- shared voices (small Cloudflare worker, see worker/) ---------- */
+  const VOICE_API = window.VOICE_API || "";
+  const randomToken = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const myToken = localStorage.getItem("hafez.voiceToken") || randomToken();
+  localStorage.setItem("hafez.voiceToken", myToken);
+  let myOwner = "";
+  if (crypto.subtle) {
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(myToken)).then((d) => {
+      myOwner = [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+    });
+  }
+  const myShared = () => shared.find((x) => x.owner === myOwner);
   const pieceCache = new Map();
 
   /* ---------- own-voice storage (IndexedDB, stays on this device) ---------- */
@@ -188,6 +202,35 @@
     renderPiece();
     setupPlayer();
     window.scrollTo(0, 0);
+    loadShared(piece);
+  }
+
+  async function loadShared(piece) {
+    if (!VOICE_API) return;
+    let list;
+    try {
+      const res = await fetch(`${VOICE_API}/list?piece=${encodeURIComponent(coll.id + "/" + piece.id)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      list = await res.json();
+    } catch (_) { return; }
+    if (g !== piece) return;
+    const key = coll.id + "/" + piece.id;
+    shared = list.sort((a, b) => a.date - b.date).map((x) => {
+      // keep the same object for an unchanged voice so playback is not interrupted
+      const old = shared.find((o) => o.owner === x.owner && o.date === x.date);
+      return old || {
+        artist: "صدای " + x.name + (x.owner === myOwner ? " (شما)" : ""), name: x.name, owner: x.owner,
+        src: `${VOICE_API}/audio?piece=${encodeURIComponent(key)}&owner=${x.owner}&v=${x.date}`,
+        sync: x.sync, durMs: x.durMs, date: x.date, remote: true,
+      };
+    });
+    refreshVoiceUI();
+  }
+
+  function refreshVoiceUI() {
+    const el = view.querySelector(".myvoice");
+    if (el) el.outerHTML = voiceBlock();
+    setupPlayer();
   }
 
   function renderPiece() {
@@ -269,6 +312,7 @@
     switch (act.dataset.act) {
       case "rec": startRecording(); return;
       case "voice-del": deleteMine(); return;
+      case "voice-share": shareMine(); return;
       case "smaller": settings.size = Math.max(0.9, +(settings.size - 0.1).toFixed(2)); applySize(); break;
       case "bigger": settings.size = Math.min(2.2, +(settings.size + 0.1).toFixed(2)); applySize(); break;
       case "harakat": settings.harakat = !settings.harakat; rerenderKeepingState(); break;
@@ -296,30 +340,32 @@
     stopAudio();
     g = null;
     if (mine) { URL.revokeObjectURL(mine.src); mine = null; }
+    shared = [];
     player.hidden = true;
   }
 
-  // option values: "me" for the user's own recording, otherwise the index in g.recitations
-  const recByVal = (v) => (v === "me" ? mine : g.recitations[Number(v)]);
+  // option values: "me" = own unshared recording, "r:<owner>" = shared voice, otherwise the index in g.recitations
+  const valOf = (r) => (r === mine ? "me" : r.remote ? "r:" + r.owner : String(g.recitations.indexOf(r)));
+  const recByVal = (v) => recs().find((r) => valOf(r) === v);
 
   function setupPlayer() {
     if (recorder) return;
     if (!recs().length) { player.hidden = true; return; }
     player.hidden = false;
-    reciterSel.innerHTML = (mine ? `<option value="me">خوانش: صدای من</option>` : "") +
-      g.recitations.map((r, i) => `<option value="${i}">خوانش: ${esc(r.artist)}</option>`).join("");
-    let saved = settings.reciter[pieceKey()] ?? settings.reciter[g.num] ?? 0;
-    if (saved === "me" ? !mine : !g.recitations.length) saved = mine ? "me" : 0;
-    if (saved !== "me") saved = Math.min(Number(saved) || 0, g.recitations.length - 1);
-    reciterSel.value = String(saved);
-    if (!rec || !recs().includes(rec)) selectRecitation(reciterSel.value, false);
+    const vals = recs().map(valOf);
+    reciterSel.innerHTML = recs().map((r) =>
+      `<option value="${esc(valOf(r))}">خوانش: ${esc(r === mine ? "صدای من (فقط این دستگاه)" : r.artist)}</option>`).join("");
+    let saved = String(settings.reciter[pieceKey()] ?? settings.reciter[g.num] ?? "0");
+    if (!vals.includes(saved)) saved = vals.includes("0") ? "0" : vals[0];
+    if (!rec || !recs().includes(rec)) selectRecitation(saved, false);
+    reciterSel.value = valOf(rec);
     updatePlayState();
   }
 
   function selectRecitation(v, autoplay) {
     const wasAt = currentMesra();
     rec = recByVal(v);
-    settings.reciter[pieceKey()] = v === "me" ? "me" : Number(v); saveSettings();
+    settings.reciter[pieceKey()] = v; saveSettings();
     audio.src = rec.src;
     seek.value = 0;
     activeMesra = -1;
@@ -467,17 +513,26 @@
   let recorder = null;   // { mr, stream, chunks, t0, marks, cur, timer, wake, cancelled }
 
   function voiceBlock() {
-    if (!canRecord() && !mine) return "";
-    if (!mine) {
-      return `<div class="myvoice"><button class="chip" data-act="rec">${micSvg} خواندن با صدای خودم</button></div>`;
+    const others = shared.filter((x) => x.owner !== myOwner);
+    const friends = others.length
+      ? `<span class="friends">صدای دوستان: ${others.map((x) => esc(x.name)).join("، ")}؛ از فهرست خوانش‌ها بشنوید.</span>` : "";
+    const redo = canRecord() ? `<button class="chip" data-act="rec">${micSvg} ضبط دوباره</button>` : "";
+    let own;
+    if (mine) {
+      const ext = mine.mime.includes("mp4") ? "m4a" : mine.mime.includes("ogg") ? "ogg" : "webm";
+      own = `<span>صدای شما فقط روی همین دستگاه است.</span>
+        ${VOICE_API ? `<button class="chip strong" data-act="voice-share">اشتراک با همه</button>` : ""}
+        ${redo}
+        <a class="chip" href="${mine.src}" download="${esc(coll.id + "-" + g.id)}.${ext}">ذخیرهٔ فایل</a>
+        <button class="chip danger" data-act="voice-del">حذف</button>`;
+    } else if (myShared()) {
+      own = `<span>صدای شما («${esc(myShared().name)}») برای همه پخش می‌شود.</span>
+        ${redo}
+        <button class="chip danger" data-act="voice-del">حذف</button>`;
+    } else {
+      own = canRecord() ? `<button class="chip" data-act="rec">${micSvg} خواندن با صدای خودم</button>` : "";
     }
-    const ext = mine.mime.includes("mp4") ? "m4a" : mine.mime.includes("ogg") ? "ogg" : "webm";
-    return `<div class="myvoice">
-      <span>صدای شما ضبط شده است (${esc(new Date(mine.date).toLocaleDateString("fa-IR"))})</span>
-      ${canRecord() ? `<button class="chip" data-act="rec">${micSvg} ضبط دوباره</button>` : ""}
-      <a class="chip" href="${mine.src}" download="${esc(coll.id + "-" + g.id)}.${ext}">ذخیرهٔ فایل</a>
-      <button class="chip danger" data-act="voice-del">حذف</button>
-    </div>`;
+    return `<div class="myvoice">${own}${friends}</div>`;
   }
 
   const totalMesras = () => g.beyts.length * 2;
@@ -485,7 +540,7 @@
 
   async function startRecording() {
     if (recorder || !g) return;
-    if (mine && !confirm("صدای قبلی شما برای این شعر پاک می‌شود و ضبط تازه جای آن را می‌گیرد. ادامه می‌دهید؟")) return;
+    if ((mine || myShared()) && !confirm("صدای قبلی شما برای این شعر پاک می‌شود و ضبط تازه جای آن را می‌گیرد. ادامه می‌دهید؟")) return;
     audio.pause();
     let stream;
     try {
@@ -581,20 +636,59 @@
     stopAudio();
     await loadMine();
     settings.reciter[pieceKey()] = "me"; saveSettings();
-    rerenderKeepingState();
-    setupPlayer();
-    toast("صدای شما ذخیره شد؛ از دکمهٔ پخش بشنوید");
+    refreshVoiceUI();
+    if (VOICE_API) await shareMine();   // share right away; if it fails it stays on this device
+    else toast("صدای شما ذخیره شد؛ از دکمهٔ پخش بشنوید");
+  }
+
+  async function shareMine() {
+    if (!mine || !VOICE_API) return;
+    let name = localStorage.getItem("hafez.voiceName") || "";
+    if (!name) {
+      name = (prompt("نام شما، برای نمایش کنار صدایتان (همهٔ کاربران این صدا را می‌شنوند):") || "").trim();
+      if (!name) { toast("صدا فقط روی همین دستگاه ماند"); return; }
+      localStorage.setItem("hafez.voiceName", name);
+    }
+    const piece = g;
+    toast("در حال اشتراک…");
+    try {
+      const d = await voiceDB.get(pieceKey());
+      const meta = new TextEncoder().encode(JSON.stringify({ name, sync: d.sync, durMs: d.durMs }));
+      const res = await fetch(`${VOICE_API}/voice?piece=${encodeURIComponent(pieceKey())}`, {
+        method: "PUT",
+        headers: { "Content-Type": d.mime || "audio/mp4", "X-Token": myToken, "X-Meta-Length": String(meta.byteLength) },
+        body: new Blob([meta, d.buf]),
+      });
+      if (!res.ok) throw new Error(res.status);
+      await voiceDB.del(pieceKey());
+    } catch (_) {
+      toast("اشتراک ممکن نشد؛ صدا روی همین دستگاه ماند");
+      return;
+    }
+    if (g !== piece) return;
+    if (rec === mine) stopAudio();
+    await loadMine(); // now empty
+    settings.reciter[pieceKey()] = "r:" + myOwner; saveSettings();
+    await loadShared(piece);
+    toast("صدای شما برای همه به اشتراک گذاشته شد");
   }
 
   async function deleteMine() {
-    if (!mine || !confirm("صدای ضبط‌شدهٔ شما برای این شعر پاک شود؟")) return;
-    try { await voiceDB.del(pieceKey()); } catch (_) { toast("حذف ممکن نشد"); return; }
-    if (rec === mine) stopAudio();
-    URL.revokeObjectURL(mine.src);
-    mine = null;
+    const remote = !mine && myShared();
+    if ((!mine && !remote) || !confirm(remote
+      ? "صدای شما برای این شعر از دسترس همه برداشته شود؟"
+      : "صدای ضبط‌شدهٔ شما روی این دستگاه پاک شود؟")) return;
+    try {
+      if (remote) {
+        const res = await fetch(`${VOICE_API}/voice?piece=${encodeURIComponent(pieceKey())}`, { method: "DELETE", headers: { "X-Token": myToken } });
+        if (!res.ok && res.status !== 404) throw new Error(res.status);
+      } else await voiceDB.del(pieceKey());
+    } catch (_) { toast("حذف ممکن نشد"); return; }
+    if (rec === mine || rec === remote) stopAudio();
+    if (remote) shared = shared.filter((x) => x !== remote);
+    else { URL.revokeObjectURL(mine.src); mine = null; }
     delete settings.reciter[pieceKey()]; saveSettings();
-    rerenderKeepingState();
-    setupPlayer();
+    refreshVoiceUI();
     toast("صدای شما حذف شد");
   }
 

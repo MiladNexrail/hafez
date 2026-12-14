@@ -250,3 +250,4 @@ body.recording main { padding-bottom: 170px; }
   background: var(--ink); color: var(--bg);
   padding: 8px 16px; border-radius: 12px; font-size: .9rem;
 }
+.myvoice .friends { flex-basis: 100%; text-align: center; }
